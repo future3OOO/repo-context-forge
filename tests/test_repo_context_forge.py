@@ -1548,6 +1548,26 @@ raise SystemExit(output_packet(packet, args))
                     if operation == "edit":
                         stray.write_text("stale = True\n")
 
+    def test_warm_snapshot_tracks_preserved_mtime_and_git_attributes(self) -> None:
+        with self.public_intent_repo() as (repo, cache, _home):
+            source = repo / "guide.txt"
+            source.write_bytes(b"one\r\n")
+            os.utime(source, (946684800, 946684800))
+            repo_context_forge.run_git(repo, ["add", "guide.txt"])
+            repo_context_forge.run_git(repo, ["commit", "-qm", "Guide"])
+            for change in ("initial", "unchanged", "same size", "attributes"):
+                with self.subTest(change=change):
+                    if change == "same size":
+                        source.write_bytes(b"two\r\n")
+                        os.utime(source, (946684800, 946684800))
+                    elif change == "attributes":
+                        (repo / ".git/info/attributes").write_text("*.txt text\n")
+                    target = repo_context_forge.ensure_local_analysis_worktree(repo, "HEAD", Path(cache))
+                    self.assertEqual(target.candidate_tree, repo_context_forge.candidate_tree(repo))
+                    expected = repo_context_forge.run_git(repo, ["rev-parse", target.candidate_tree + ":guide.txt"])
+                    self.assertEqual(repo_context_forge.run_git(
+                        target.analysis_repo, ["hash-object", "guide.txt"]), expected)
+
     def test_public_local_bootstrap_aligns_generated_candidate_exclusions(self) -> None:
         with self.public_intent_repo() as (repo, cache_dir, runtime_home):
             magic_cache = repo / ":(exclude)owned" / ".gitnexus"
