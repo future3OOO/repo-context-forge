@@ -709,18 +709,9 @@ def candidate_tree(repo: Path, index: Path | None = None) -> str:
         with tempfile.TemporaryDirectory(prefix="repo-context-forge-index-") as temp:
             return candidate_tree(repo, Path(temp) / "index")
 
-    # Git's stat cache can miss same-size writes with preserved mtimes. Reuse it
-    # only while both the source and its Git conversion rules stayed unchanged.
-    read = ["git", "read-tree"]
-    if index.exists():
-        common = Path(run_git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]))
-        roots = [str(path) for path in (common / "config", common / "info") if path.exists()]
-        changed = run_cmd(["find", ".", *roots, "-name", ".git", "-prune", "-o",
-                           "-cnewer", str(index), "-printf", "1", "-quit"], cwd=repo, allow_fail=True)
-        if not changed.returncode and not changed.stdout:
-            read.append("--reset")
+    # Reset from Git objects, never from stat data left by an earlier capture.
     env = dict(os.environ, GIT_INDEX_FILE=str(index))
-    run_cmd([*read, "HEAD"], cwd=repo, env=env)
+    run_cmd(["git", "read-tree", "HEAD"], cwd=repo, env=env)
     run_cmd(["git", "add", "-A", "--", "."], cwd=repo, env=env)
     return run_cmd(["git", "write-tree"], cwd=repo, env=env).stdout.strip()
 
