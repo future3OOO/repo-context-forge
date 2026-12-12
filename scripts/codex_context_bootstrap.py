@@ -96,21 +96,6 @@ def branch_is_behind_upstream(repo: Path, branch: str) -> tuple[str, str, str] |
     return branch, local_sha, upstream_sha
 
 
-def context_surface_paths(git_state: forge.GitState) -> list[str]:
-    return [
-        path
-        for path in forge.unique_ordered(
-            [
-                *git_state.pr_files,
-                *git_state.staged_files,
-                *git_state.unstaged_files,
-                *git_state.untracked_files,
-            ]
-        )
-        if not forge.is_generated_or_cache_path(path)
-    ]
-
-
 def is_user_worktree(path: str, cache_dir: Path) -> bool:
     resolved = Path(path).resolve()
     cache_root = cache_dir.resolve()
@@ -142,13 +127,12 @@ def should_block_empty_checkout(
     head_ref: str,
     intent: str | None,
 ) -> str | None:
-    if mode == "repo":
-        return None
-    if mode == "pr":
+    if mode in {"repo", "pr"} or intent:
         return None
     git_state = forge.read_git_state(repo, base_ref or head_ref, head_ref)
-    has_any_surface = bool(context_surface_paths(git_state) or intent)
-    if has_any_surface:
+    if (any(path.split("/", 1)[0] not in forge.PRIVATE_OUTPUTS
+            for paths in (git_state.pr_files, git_state.staged_files, git_state.unstaged_files) for path in paths)
+            or any(not forge.is_generated_or_cache_path(path) for path in git_state.untracked_files)):
         return None
     if forge.is_detached(repo):
         return "detached checkout has no target surface; select the active PR worktree"

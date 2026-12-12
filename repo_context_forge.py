@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterable, Literal
 from urllib.parse import urlsplit
@@ -35,7 +35,9 @@ GitNexusMode = Literal["off", "check", "auto"]
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "repo-context-forge"
 CACHE_CHECKOUT_DIRS = ("analysis-worktrees", "analysis-checkouts", "worktrees")
 CACHE_CHECKOUT_TTL_SECONDS = 24 * 60 * 60
-TOOL_CACHE_DIRS = (".soulforge", ".codex", ".gitnexus", workflow_index.INDEX_DIR)
+PRIVATE_OUTPUTS = (".soulforge", ".gitnexus", workflow_index.INDEX_DIR)
+ANALYSIS_INPUTS = ("--", ".", *(f":(top,exclude){path}" for path in PRIVATE_OUTPUTS))
+TOOL_CACHE_DIRS = (*PRIVATE_OUTPUTS, ".codex")
 TOOL_CACHE_PATHS = (*TOOL_CACHE_DIRS, ".claude/skills/gitnexus")
 TOOL_CACHE_PREFIXES = tuple(f"{name}/" for name in TOOL_CACHE_PATHS)
 # One tool result delivers about 10k tokens (measured on Codex); the intake header
@@ -82,6 +84,7 @@ class TargetState:
     source_dirty: bool
     target_dirty: bool
     cache_key: str | None
+    candidate_tree: str = ""
 
 
 MapFile = workflow_index.IndexedFile
@@ -355,7 +358,7 @@ def file_role(path: str) -> str:
 
 def cleanup_soulforge_gitignore_change(repo: Path) -> None:
     paths = dirty_paths(repo)
-    if ".gitignore" not in paths:
+    if ".gitignore" not in paths or not os.path.lexists(repo / ".gitignore"):
         return
     diff = run_git(repo, ["diff", "--", ".gitignore"], allow_fail=True)
     changed_lines = [
@@ -389,10 +392,11 @@ def cleanup_soulforge_gitignore_change(repo: Path) -> None:
 
 
 def is_dirty(repo: Path, *, ignore_tool_cache: bool = False) -> bool:
-    paths = dirty_paths(repo)
-    if ignore_tool_cache:
-        paths = filter_tool_cache_dirty_paths(paths)
-    return bool(paths)
+    status = porcelain_status(repo)
+    if not ignore_tool_cache:
+        return bool(status)
+    return any(not row.startswith("?? ") and row[3:].split("/", 1)[0] not in PRIVATE_OUTPUTS
+               for row in status.splitlines()) or bool(filter_tool_cache_dirty_paths(parse_porcelain_paths(status)))
 
 
 def read_git_state(repo: Path, base_ref: str, head_ref: str = "HEAD") -> GitState:
@@ -692,61 +696,20 @@ def require_cache_path(path: Path, cache_root: Path) -> Path:
     return resolved
 
 
-def repo_relative_path(path: str) -> Path:
-    relative = Path(path)
-    if relative.is_absolute() or ".." in relative.parts:
-        raise RuntimeError(f"unsafe repository path: {path}")
-    return relative
+def source_worktree_files(repo: Path) -> Iterable[str]:
+    files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=repo)
+    for path in os.fsdecode(files).split("\0"):
+        if path and not is_generated_or_cache_path(path):
+            yield path
 
 
-def source_worktree_files(repo: Path) -> list[str]:
-    tracked = split_lines(run_git(repo, ["ls-files"], allow_fail=True))
-    untracked = split_lines(
-        run_git(repo, ["ls-files", "--others", "--exclude-standard"], allow_fail=True)
-    )
-    return [
-        path
-        for path in unique_ordered([*tracked, *untracked])
-        if not is_generated_or_cache_path(path)
-    ]
-
-
-def candidate_tree(repo: Path) -> str:
-    with tempfile.TemporaryDirectory(prefix="repo-context-forge-index-") as temp_dir:
-        index_path = Path(temp_dir) / "index"
-        env = dict(os.environ)
-        for variable in ("GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
-            env.pop(variable, None)
-        env.update({
-            "GIT_INDEX_FILE": str(index_path),
-            "GIT_LITERAL_PATHSPECS": "1",
-        })
+def candidate_tree(repo: Path, index: Path | None = None) -> str:
+    """Capture the same Git tree as the caller without consulting its staging area."""
+    with tempfile.TemporaryDirectory(prefix="repo-context-forge-index-") as temp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(index or Path(temp) / "index"))
         run_cmd(["git", "read-tree", "HEAD"], cwd=repo, env=env)
         run_cmd(["git", "add", "-A", "--", "."], cwd=repo, env=env)
-        generated_paths = run_cmd(
-            ["git", "ls-files", "-z"], cwd=repo, env=env).stdout.split("\0")
-        run_cmd(
-            ["git", "rm", "-r", "--cached", "--ignore-unmatch", "--",
-             *TOOL_CACHE_PATHS, *(path for path in generated_paths
-                                  if path and is_generated_or_cache_path(path))],
-            cwd=repo,
-            env=env,
-        )
         return run_cmd(["git", "write-tree"], cwd=repo, env=env).stdout.strip()
-
-
-def locally_deleted_files(repo: Path) -> list[str]:
-    unstaged = split_lines(
-        run_git(repo, ["diff", "--name-only", "--diff-filter=D"], allow_fail=True)
-    )
-    staged = split_lines(
-        run_git(repo, ["diff", "--name-only", "--cached", "--diff-filter=D"], allow_fail=True)
-    )
-    return [
-        path
-        for path in unique_ordered([*unstaged, *staged])
-        if not is_generated_or_cache_path(path)
-    ]
 
 
 def remove_path(path: Path) -> None:
@@ -756,11 +719,17 @@ def remove_path(path: Path) -> None:
         path.unlink()
 
 
+def analysis_git(repo: Path, *args: str, allow_fail: bool = False) -> subprocess.CompletedProcess[str]:
+    """Restore, clean and verify the same paths regardless of caller pathspec settings."""
+    env = {k: v for k, v in os.environ.items() if k not in {
+        "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"}}
+    return run_cmd(["git", *args, *ANALYSIS_INPUTS], cwd=repo, env=env, allow_fail=allow_fail)
+
+
 def reset_cached_worktree(worktree: Path, cache_dir: Path, *, allow_fail: bool = False) -> None:
     require_cache_path(worktree, cache_dir)
     run_git(worktree, ["reset", "--hard", "HEAD"], allow_fail=allow_fail)
-    exclusions = [item for path in TOOL_CACHE_DIRS for item in ("-e", f"{path}/")]
-    run_git(worktree, ["clean", "-fd", *exclusions], allow_fail=allow_fail)
+    analysis_git(worktree, "clean", "-fdx", allow_fail=allow_fail)
     # The map and index survive the reset, and SoulForge writes through any path in them
     # (map sidecars, memory.db), so none may point outside the cache (a checked-in symlink would).
     for retained in (worktree / ".soulforge", worktree / workflow_index.INDEX_DIR):
@@ -771,23 +740,16 @@ def reset_cached_worktree(worktree: Path, cache_dir: Path, *, allow_fail: bool =
                 require_cache_path(Path(root, name), cache_dir)
 
 
-def overlay_source_worktree(source_repo: Path, analysis_repo: Path) -> None:
-    for path in locally_deleted_files(source_repo):
-        target = analysis_repo / repo_relative_path(path)
-        remove_path(target)
-
-    for path in source_worktree_files(source_repo):
-        relative = repo_relative_path(path)
-        source = source_repo / relative
-        target = analysis_repo / relative
-        if not os.path.lexists(source):
-            remove_path(target)
-            continue
-        if source.is_dir() and not source.is_symlink():
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        remove_path(target)
-        shutil.copy2(source, target, follow_symlinks=False)
+def analysis_matches(state: TargetState, tree: str) -> bool:
+    """Check both tracked and extra inputs, leaving each tool its private output root."""
+    repo = state.analysis_repo
+    if state.candidate_tree:
+        live = run_cmd(["git", "ls-files", "-z", "--modified", "--others", "--exclude-standard"],
+                       cwd=state.source_repo, env=dict(os.environ, GIT_INDEX_FILE=str(repo / ".git" / "source-index")))
+        if live.stdout:
+            return False
+    diff = analysis_git(repo, "diff", "--quiet", "--no-ext-diff", tree, allow_fail=True)
+    return diff.returncode == 0 and not analysis_git(repo, "ls-files", "--others", "-z").stdout
 
 
 def checkout_uses_external_git_dir(checkout: Path) -> bool:
@@ -823,13 +785,7 @@ def ensure_cached_checkout(source_repo: Path, head_sha: str, checkout: Path, cac
 
     run_git(checkout, ["checkout", "-B", "repo-context-forge-target", head_sha])
     reset_cached_worktree(checkout, cache_dir)
-    # candidate_tree already excludes these, but the checkout still carries them,
-    # so whatever indexes this tree reports their absence from the candidate as an
-    # unattributable change. Excluded here, before the overlay and before any
-    # index is built. Appended, never rewritten: this file may carry exclusions
-    # the producer did not write. TOOL_CACHE_DIRS, not TOOL_CACHE_PATHS: exactly
-    # what reset_cached_worktree keeps, so cleanup behaviour is unchanged, and
-    # excluding .claude/skills/gitnexus would leave .claude undeletable.
+    # Private outputs must stay out of Git status across cache reuse.
     exclude_file = checkout / ".git" / "info" / "exclude"
     exclude_file.parent.mkdir(parents=True, exist_ok=True)
     present = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
@@ -902,8 +858,10 @@ def ensure_local_analysis_worktree(
         source_repo, head_sha, cache_dir, "local", candidate_slot)
 
     ensure_cached_checkout(source_repo, head_sha, worktree, cache_dir)
-    overlay_source_worktree(source_repo, worktree)
-
+    tree = candidate_tree(source_repo, worktree / ".git" / "source-index")
+    # The shared clone can restore the captured objects directly, including
+    # unstaged deletions, executable bits and symlinks, without a second live read.
+    analysis_git(worktree, "restore", "--source", tree, "--staged", "--worktree")
     source_dirty = is_dirty(source_repo, ignore_tool_cache=True)
     return TargetState(
         mode="local",
@@ -915,6 +873,7 @@ def ensure_local_analysis_worktree(
         source_dirty=source_dirty,
         target_dirty=source_dirty,
         cache_key=key,
+        candidate_tree=tree,
     )
 
 
@@ -927,46 +886,10 @@ def resolve_target_state(
     candidate_slot: bool = False,
 ) -> TargetState:
     source_repo = repo_root(repo)
-    if mode == "pr":
-        target = ensure_pr_worktree(source_repo, head_ref, cache_dir, candidate_slot)
-        return TargetState(
-            mode=target.mode,
-            source_repo=target.source_repo,
-            analysis_repo=target.analysis_repo,
-            base_ref=base_ref,
-            head_ref=head_ref,
-            head_sha=target.head_sha,
-            source_dirty=target.source_dirty,
-            target_dirty=target.target_dirty,
-            cache_key=target.cache_key,
-        )
-
-    if mode == "repo":
-        target = ensure_repo_analysis_checkout(source_repo, head_ref, cache_dir, candidate_slot)
-        return TargetState(
-            mode=target.mode,
-            source_repo=target.source_repo,
-            analysis_repo=target.analysis_repo,
-            base_ref=base_ref,
-            head_ref=head_ref,
-            head_sha=target.head_sha,
-            source_dirty=target.source_dirty,
-            target_dirty=target.target_dirty,
-            cache_key=target.cache_key,
-        )
-
-    target = ensure_local_analysis_worktree(source_repo, head_ref, cache_dir, candidate_slot)
-    return TargetState(
-        mode=mode,
-        source_repo=target.source_repo,
-        analysis_repo=target.analysis_repo,
-        base_ref=base_ref,
-        head_ref=head_ref,
-        head_sha=target.head_sha,
-        source_dirty=target.source_dirty,
-        target_dirty=target.target_dirty,
-        cache_key=target.cache_key,
-    )
+    checkout = {"pr": ensure_pr_worktree, "repo": ensure_repo_analysis_checkout}
+    target = checkout.get(mode, ensure_local_analysis_worktree)(
+        source_repo, head_ref, cache_dir, candidate_slot)
+    return replace(target, mode=mode, base_ref=base_ref)
 
 
 _PYTHON_FROM_IMPORT = re.compile(r"^\s*from\s+([.\w]+)\s+import\s+\(?([^)]*)\)?\s*$", re.S)
@@ -2899,18 +2822,13 @@ def make_packet(
     target_state = resolve_target_state(
         repo, mode, base_ref, head_ref, cache_dir, candidate_slot)
     sweep_cache_checkouts(cache_dir)
-    analysis_candidate_tree = candidate_tree(target_state.analysis_repo)
-    expected_candidate_tree = (
-        candidate_tree(target_state.source_repo)
-        if mode in {"local", "intent"}
-        else analysis_candidate_tree
-    )
-    if analysis_candidate_tree != expected_candidate_tree:
-        raise RuntimeError("analysis checkout does not match the source candidate tree")
     if target_state.cache_key is None:
         raise RuntimeError("packet analysis checkout must be cache-owned")
     require_cache_path(target_state.analysis_repo, cache_dir)
-    gitignore_dirty_before_build = ".gitignore" in dirty_paths(target_state.analysis_repo)
+    expected_candidate_tree = target_state.candidate_tree or run_git(
+        target_state.analysis_repo, ["rev-parse", target_state.head_sha + "^{tree}"])
+    if not analysis_matches(target_state, expected_candidate_tree):
+        raise RuntimeError("analysis checkout does not match the source candidate tree")
     native_index = workflow_index.WorkflowIndex(target_state.analysis_repo, file_role)
     native_index.ensure_current(
         source_worktree_files(target_state.analysis_repo),
@@ -2935,8 +2853,7 @@ def make_packet(
         mentioned=[item.path for item in intent_resolution.file_evidence if item.exact_file] if mode == "intent" else [],
         edited=selected_files(source_git_state, "dirty") if ranked else [],
     )
-    can_cleanup_analysis = target_state.analysis_repo.resolve() != target_state.source_repo.resolve()
-    if can_cleanup_analysis and (mode == "pr" or not gitignore_dirty_before_build):
+    if build_result.returncode is not None:
         cleanup_soulforge_gitignore_change(target_state.analysis_repo)
     soul_map = SoulForgeMap(target_state.analysis_repo, native_index)
     # Standalone analyze stays SoulForge-strict; Codex bootstrap explicitly opts into native fallback.
@@ -3078,15 +2995,10 @@ def make_packet(
         # The graph result, before intent gaps block the packet, decides the receipt: a gap-blocked
         # rerun of the same candidate then reuses its index instead of reanalyzing it.
         if gitnexus_mode != "off" and gitnexus_analysis.result_is_resolved(analysis):
-            if mode in {"local", "intent"}:
-                source_gitignore = target_state.source_repo / ".gitignore"
-                analysis_gitignore = target_state.analysis_repo / ".gitignore"
-                remove_path(analysis_gitignore)
-                if os.path.lexists(source_gitignore):
-                    shutil.copy2(source_gitignore, analysis_gitignore, follow_symlinks=False)
-            else:
-                cleanup_soulforge_gitignore_change(target_state.analysis_repo)
-            if candidate_tree(target_state.analysis_repo) == expected_candidate_tree:
+            cleanup_soulforge_gitignore_change(target_state.analysis_repo)
+            # A receipt from entry cannot certify the checkout at publication.
+            gitnexus_status.update(index_fresh=False, indexed_candidate_tree="")
+            if analysis_matches(target_state, expected_candidate_tree):
                 gitnexus_status = gitnexus_analysis.publish_receipt(
                     gitnexus_status,
                     target_state.analysis_repo,

@@ -1519,6 +1519,35 @@ raise SystemExit(output_packet(packet, args))
                     (0, expected_tree, expected_tree, 0, status, index_tree),
                     "CANDIDATE_GRAPH_OMISSION_ERASED")
 
+    def test_skill_edits_follow_git_even_under_tool_directories(self) -> None:
+        with self.public_intent_repo() as (repo, cache, home):
+            guide = Path(".claude/skills/gitnexus/guide/SKILL.md")
+            skill = Path(".codex/skills/project/SKILL.md")
+            for path in (guide, skill):
+                (repo / path).parent.mkdir(parents=True)
+                (repo / path).write_text("original\n")
+            git = repo_context_forge.run_git
+            git(repo, ["add", "-f", str(guide), str(skill)])
+            git(repo, ["commit", "-qm", "Project skills"])
+            for operation in ("clean", "edit", "delete"):
+                with self.subTest(operation=operation):
+                    if operation == "edit":
+                        (repo / skill).write_text("edited\n")
+                    elif operation == "delete":
+                        (repo / guide).unlink()
+                    git(repo, ["add", "-u"])
+                    expected = git(repo, ["write-tree"])
+                    result, packet = self.run_public_bootstrap(repo, cache, home, mode="auto")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    checkout = Path(packet["target_state"]["analysis_repo"])
+                    self.assertEqual(packet["advisorProjection"]["indexedCandidateTree"], expected)
+                    self.assertEqual((checkout / skill).read_bytes(), (repo / skill).read_bytes())
+                    self.assertEqual((checkout / guide).exists(), (repo / guide).exists())
+                    stray = checkout / ".codex/stray.py"
+                    self.assertFalse(stray.exists())
+                    if operation == "edit":
+                        stray.write_text("stale = True\n")
+
     def test_public_local_bootstrap_aligns_generated_candidate_exclusions(self) -> None:
         with self.public_intent_repo() as (repo, cache_dir, runtime_home):
             magic_cache = repo / ":(exclude)owned" / ".gitnexus"
@@ -1531,9 +1560,11 @@ raise SystemExit(output_packet(packet, args))
             cache = repo / "src" / "__pycache__"
             cache.mkdir()
             (cache / "a.cpython-311.pyc").write_bytes(b"bytes")
-            payload.unlink()
-            expected_tree = repo_context_forge.candidate_tree(repo)
-            payload.write_text("cache\n", encoding="utf-8")
+            # The literal pathspec-like name belongs to the Git tree even though
+            # it is not eligible for ranking. Capture Git's answer independently.
+            repo_context_forge.run_git(repo, ["add", "-A", "--", "."])
+            expected_tree = repo_context_forge.run_git(repo, ["write-tree"])
+            repo_context_forge.run_git(repo, ["reset", "-q", "HEAD", "--", "."])
             source_status = repo_context_forge.porcelain_status(repo)
             result, packet = self.run_public_bootstrap(
                 repo, cache_dir, runtime_home, mode="local")
